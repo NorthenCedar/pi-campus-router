@@ -1,0 +1,13 @@
+# Personal credentials & local overrides (NEVER commit!)
+config.env
+*.env
+!config.env.example
+
+# Offline package caches & logs
+debs/
+*.deb
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

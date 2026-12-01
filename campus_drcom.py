@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""
+Generic Dr.COM (eportal) Auto-Login, Keepalive & AP Channel-Sync Daemon
+for Raspberry Pi 4B Single-Radio Concurrent Router.
+"""
+import ipaddress
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+CONF_ENV = "/etc/pi-router/config.env"
+STATUS_PATH = "/run/pi-router/status.json"
+
+
+def load_env(path):
+    cfg = {}
+    if not os.path.exists(path):
+        return cfg
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            cfg[k.strip()] = v.strip().strip('"').strip("'")
+    return cfg
+
+
+def get_iface_ipv4(iface):
+    try:
+        out = subprocess.check_output(
+            ["ip", "-4", "-o", "addr", "show", "dev", iface],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)/", out)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+
+def get_wan_iface_and_ip():
+    """Prefer wired eth0 if it has a valid IPv4 address; otherwise fall back to wlan0."""
+    for iface in ("eth0", "wlan0"):
+        ip = get_iface_ipv4(iface)
+        if ip and not ip.startswith("169.254."):
+            return iface, ip
+    return "", ""
+
+
+def get_iface_channel(iface):
+    try:
+        out = subprocess.check_output(
+            ["iw", "dev", iface, "info"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        m = re.search(r"channel\s+(\d+)\s+\((\d+)\s+MHz\)", out)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    return 0, 0
+
+
+def is_eligible_campus_ip(ip_str, prefix):
+    if not ip_str:
+        return False
+    if prefix:
+        return ip_str.startswith(prefix)
+    try:
+        ip_obj = ipaddress.IPv4Address(ip_str)
+        return ip_obj.is_private and not ip_obj.is_link_local and not ip_obj.is_loopback
+    except ValueError:
+        return False
+
+
+def check_internet(portal_host=""):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for url in (
+        "http://connect.rom.miui.com/generate_204",
+        "http://connectivitycheck.gstatic.com/generate_204",
+    ):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with opener.open(req, timeout=3) as resp:
+                body = resp.read(256).decode("utf-8", errors="ignore")
+                if resp.status == 204:
+                    return True, "HTTP 204"
+                if (portal_host and portal_host in body) or "Dr.COM" in body or "eportal" in body:
+                    return False, "portal hijack"
+                if resp.status == 200 and len(body) == 0:
+                    return True, "HTTP 200"
+        except Exception:
+            continue
+
+    # Fallback TCP 443 check (AliDNS)
+    try:
+        with socket.create_connection(("223.5.5.5", 443), timeout=3):
+            return True, "TCP 223.5.5.5:443"
+    except Exception as e:
+        return False, str(e)
+
+
+def drcom_login(cfg, client_ip):
+    host = cfg.get("PORTAL_HOST", "").strip()
+    port = cfg.get("PORTAL_PORT", "801").strip()
+    user = cfg.get("PORTAL_USER", "").strip()
+    pwd = cfg.get("PORTAL_PASS", "")
+    ac_ip = cfg.get("PORTAL_AC_IP", "").strip()
+    ac_name = cfg.get("PORTAL_AC_NAME", "").strip()
+    login_method = cfg.get("PORTAL_LOGIN_METHOD", "1").strip()
+    js_version = cfg.get("PORTAL_JS_VERSION", "3.3.2").strip()
+
+    if not host or not user or not client_ip:
+        return False, "portal disabled or missing config"
+
+    qs = urllib.parse.urlencode({
+        "c": "Portal",
+        "a": "login",
+        "callback": "dr1003",
+        "login_method": login_method,
+        "user_account": user,
+        "user_password": pwd,
+        "wlan_user_ip": client_ip,
+        "wlan_user_ipv6": "",
+        "wlan_user_mac": "000000000000",
+        "wlan_ac_ip": ac_ip,
+        "wlan_ac_name": ac_name,
+        "jsVersion": js_version,
+    })
+    url = f"http://{host}:{port}/eportal/?{qs}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Referer": f"http://{host}/",
+        },
+    )
+    try:
+        with opener.open(req, timeout=5) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        m = re.search(r"dr1003\((.*)\)", raw, re.S)
+        if m:
+            d = json.loads(m.group(1))
+            res = str(d.get("result", ""))
+            rc = str(d.get("ret_code", ""))
+            msg = d.get("msg", "")
+            if res == "1" or res.lower() == "ok":
+                return True, f"login ok ({client_ip})"
+            if rc == "2":
+                return True, f"already online ({client_ip})"
+            return False, f"rejected result={res} ret_code={rc} msg={msg}"
+        return False, f"unexpected resp: {raw[:120]}"
+    except Exception as e:
+        return False, f"portal err: {e}"
+
+
+def write_status(data):
+    os.makedirs(os.path.dirname(STATUS_PATH), exist_ok=True)
+    tmp = STATUS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, STATUS_PATH)
+
+
+def main():
+    once = "--once" in sys.argv
+    while True:
+        cfg = load_env(CONF_ENV)
+        portal_host = cfg.get("PORTAL_HOST", "").strip()
+        portal_user = cfg.get("PORTAL_USER", "").strip()
+        wan_prefix = cfg.get("WAN_IP_PREFIX", "").strip()
+
+        wan_if, wan_ip = get_wan_iface_and_ip()
+        w_ch, w_freq = get_iface_channel("wlan0")
+        a_ch, _ = get_iface_channel("uap0")
+
+        online = False
+        detail = "no wan ip"
+        portal_msg = ""
+
+        if wan_ip:
+            online, detail = check_internet(portal_host)
+            if portal_user and is_eligible_campus_ip(wan_ip, wan_prefix):
+                if not online or once:
+                    ok, portal_msg = drcom_login(cfg, wan_ip)
+                    tag = "once" if once else "auto"
+                    print(f"[DrCOM:{tag}] iface={wan_if} ip={wan_ip} ok={ok} {portal_msg}", flush=True)
+                    if ok and not online:
+                        time.sleep(0.8)
+                        online, detail = check_internet(portal_host)
+
+        # Keep uap0 synced to wlan0 channel in single-radio AP+STA mode (#channels <= 1)
+        if wan_if == "wlan0" and w_ch > 0 and a_ch > 0 and w_ch != a_ch:
+            print(
+                f"[ChannelSync] wlan0 ch={w_ch} != uap0 ch={a_ch}, restarting pi-router-ap.service",
+                flush=True,
+            )
+            subprocess.run(["systemctl", "restart", "pi-router-ap.service"], check=False)
+
+        write_status({
+            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "wan_if": wan_if,
+            "wan_ip": wan_ip,
+            "wlan0_chan": w_ch,
+            "wlan0_freq": w_freq,
+            "uap0_chan": a_ch,
+            "online": online,
+            "detail": detail,
+            "portal_msg": portal_msg,
+        })
+
+        if once:
+            break
+        interval = max(10, int(cfg.get("CHECK_INTERVAL", "30")))
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    main()
