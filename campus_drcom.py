@@ -3,6 +3,7 @@
 Generic Dr.COM (eportal) Auto-Login, Keepalive & AP Channel-Sync Daemon
 for Raspberry Pi 4B Single-Radio Concurrent Router.
 """
+import http.client
 import ipaddress
 import json
 import os
@@ -82,30 +83,37 @@ def is_eligible_campus_ip(ip_str, prefix):
 
 
 def check_internet(portal_host=""):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    for url in (
-        "http://connect.rom.miui.com/generate_204",
-        "http://connectivitycheck.gstatic.com/generate_204",
+    """Strictly check IPv4 (AF_INET) connectivity without following 302 redirects,
+    so unauthenticated campus IPv6 cannot mask a dropped IPv4 Dr.COM session."""
+    for host, path in (
+        ("connect.rom.miui.com", "/generate_204"),
+        ("connectivitycheck.gstatic.com", "/generate_204"),
     ):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with opener.open(req, timeout=3) as resp:
+            infos = socket.getaddrinfo(host, 80, socket.AF_INET, socket.SOCK_STREAM)
+            if not infos:
+                continue
+            ipv4 = infos[0][4][0]
+            conn = http.client.HTTPConnection(ipv4, 80, timeout=3)
+            try:
+                conn.request("GET", path, headers={"Host": host, "User-Agent": "Mozilla/5.0", "Connection": "close"})
+                resp = conn.getresponse()
+                loc = resp.getheader("Location") or ""
                 body = resp.read(256).decode("utf-8", errors="ignore")
                 if resp.status == 204:
-                    return True, "HTTP 204"
+                    return True, "IPv4 HTTP 204"
+                if resp.status in (301, 302, 303, 307, 308):
+                    return False, f"IPv4 portal redirect ({loc[:80]})"
                 if (portal_host and portal_host in body) or "Dr.COM" in body or "eportal" in body:
-                    return False, "portal hijack"
+                    return False, "IPv4 portal hijack"
                 if resp.status == 200 and len(body) == 0:
-                    return True, "HTTP 200"
+                    return True, "IPv4 HTTP 200"
+                return False, f"IPv4 HTTP {resp.status}"
+            finally:
+                conn.close()
         except Exception:
             continue
-
-    # Fallback TCP 443 check (AliDNS)
-    try:
-        with socket.create_connection(("223.5.5.5", 443), timeout=3):
-            return True, "TCP 223.5.5.5:443"
-    except Exception as e:
-        return False, str(e)
+    return False, "IPv4 probe failed"
 
 
 def drcom_login(cfg, client_ip):
