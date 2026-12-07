@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-Generic Dr.COM (eportal) Auto-Login, Keepalive & AP Channel-Sync Daemon
-for Raspberry Pi 4B Single-Radio Concurrent Router.
+Generic Dr.COM (eportal v4 XOR-encrypted + v3 legacy fallback) Auto-Login,
+Keepalive & AP Channel-Sync Daemon for Raspberry Pi 4B Single-Radio Concurrent Router.
 """
+import base64
 import http.client
 import ipaddress
 import json
 import os
+import random
 import re
 import socket
 import subprocess
@@ -116,6 +118,67 @@ def check_internet(portal_host=""):
     return False, "IPv4 probe failed"
 
 
+def xor_key(secret):
+    ret = 0
+    for b in secret.encode("utf-8"):
+        ret ^= b
+    return ret
+
+
+def xor_hex_encode(val, key):
+    if val is None or val == "":
+        return ""
+    return "".join(f"{b ^ key:02x}" for b in str(val).encode("utf-8"))
+
+
+def fetch_portal_indices(opener, host, port, client_ip, ac_ip):
+    """Best-effort fetch of Dr.COM v4 program_index & page_index via loadConfig."""
+    try:
+        ip_b64 = base64.b64encode(client_ip.encode("utf-8")).decode("ascii")
+        ac_b64 = base64.b64encode(ac_ip.encode("utf-8")).decode("ascii") if ac_ip else ""
+        qs = urllib.parse.urlencode({
+            "callback": "dr1001",
+            "program_index": "",
+            "wlan_vlan_id": "0",
+            "wlan_user_ip": ip_b64,
+            "wlan_user_ipv6": "",
+            "wlan_user_ssid": "",
+            "wlan_user_areaid": "",
+            "wlan_ac_ip": ac_b64,
+            "wlan_ap_mac": "000000000000",
+            "gw_id": "000000000000",
+            "jsVersion": "4.X",
+        })
+        req = urllib.request.Request(
+            f"http://{host}:{port}/eportal/portal/page/loadConfig?{qs}",
+            headers={"User-Agent": "Mozilla/5.0", "Referer": f"http://{host}/"},
+        )
+        with opener.open(req, timeout=4) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        m = re.search(r"dr1001\((.*)\)", raw, re.S)
+        if m:
+            d = json.loads(m.group(1)).get("data") or {}
+            return str(d.get("program_index", "")), str(d.get("page_index", ""))
+    except Exception:
+        pass
+    return "", ""
+
+
+def parse_drcom_jsonp(raw, client_ip, tag):
+    m = re.search(r"dr1003\((.*)\)", raw, re.S)
+    if not m:
+        return False, f"{tag} unexpected resp: {raw[:120]}"
+    d = json.loads(m.group(1))
+    res = str(d.get("result", ""))
+    rc = str(d.get("ret_code", ""))
+    msg = d.get("msg", "")
+    if res == "1" or res.lower() == "ok":
+        return True, f"{tag} login ok ({client_ip})"
+    if rc == "2":
+        return True, f"{tag} already online ({client_ip})"
+    return False, f"{tag} rejected result={res} ret_code={rc} msg={msg}"
+
+
 def drcom_login(cfg, client_ip):
     host = cfg.get("PORTAL_HOST", "").strip()
     port = cfg.get("PORTAL_PORT", "801").strip()
@@ -125,10 +188,61 @@ def drcom_login(cfg, client_ip):
     ac_name = cfg.get("PORTAL_AC_NAME", "").strip()
     login_method = cfg.get("PORTAL_LOGIN_METHOD", "1").strip()
     js_version = cfg.get("PORTAL_JS_VERSION", "3.3.2").strip()
+    protocol = cfg.get("PORTAL_PROTOCOL", "auto").strip().lower()
+    secret_key = cfg.get("PORTAL_SECRET_KEY", "drcom").strip() or "drcom"
 
     if not host or not user or not client_ip:
         return False, "portal disabled or missing config"
 
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Referer": f"http://{host}/",
+    }
+
+    last_err = ""
+
+    # 1) Dr.COM v4 XOR-encrypted (/eportal/portal/login with encrypt=1)
+    if protocol in ("auto", "v4"):
+        prog_idx, page_idx = fetch_portal_indices(opener, host, port, client_ip, ac_ip)
+        key = xor_key(secret_key)
+        v4_raw = {
+            "callback": "dr1003",
+            "login_method": login_method,
+            "user_account": user,
+            "user_password": pwd,
+            "wlan_user_ip": client_ip,
+            "wlan_user_ipv6": "",
+            "wlan_user_mac": "000000000000",
+            "wlan_vlan_id": "0",
+            "wlan_ac_ip": ac_ip,
+            "wlan_ac_name": ac_name,
+            "jsVersion": "4.X",
+            "terminal_type": "1",
+            "lang": "zh-cn",
+            "program_index": prog_idx,
+            "page_index": page_idx,
+        }
+        v4_enc = {k: xor_hex_encode(v, key) for k, v in v4_raw.items()}
+        v4_enc["encrypt"] = "1"
+        v4_enc["v"] = str(random.randint(500, 10500))
+        v4_enc["lang"] = "zh"
+
+        v4_url = f"http://{host}:{port}/eportal/portal/login?{urllib.parse.urlencode(v4_enc)}"
+        try:
+            req = urllib.request.Request(v4_url, headers=headers)
+            with opener.open(req, timeout=5) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            ok, msg = parse_drcom_jsonp(raw, client_ip, "v4-enc")
+            if ok or protocol == "v4" or ("解密" not in msg and "unexpected" not in msg):
+                return ok, msg
+            last_err = msg
+        except Exception as e:
+            last_err = f"v4-enc err: {e}"
+            if protocol == "v4":
+                return False, last_err
+
+    # 2) Legacy Dr.COM v3 (/eportal/?c=Portal&a=login)
     qs = urllib.parse.urlencode({
         "c": "Portal",
         "a": "login",
@@ -144,31 +258,13 @@ def drcom_login(cfg, client_ip):
         "jsVersion": js_version,
     })
     url = f"http://{host}:{port}/eportal/?{qs}"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0",
-            "Referer": f"http://{host}/",
-        },
-    )
     try:
+        req = urllib.request.Request(url, headers=headers)
         with opener.open(req, timeout=5) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-        m = re.search(r"dr1003\((.*)\)", raw, re.S)
-        if m:
-            d = json.loads(m.group(1))
-            res = str(d.get("result", ""))
-            rc = str(d.get("ret_code", ""))
-            msg = d.get("msg", "")
-            if res == "1" or res.lower() == "ok":
-                return True, f"login ok ({client_ip})"
-            if rc == "2":
-                return True, f"already online ({client_ip})"
-            return False, f"rejected result={res} ret_code={rc} msg={msg}"
-        return False, f"unexpected resp: {raw[:120]}"
+        return parse_drcom_jsonp(raw, client_ip, "v3")
     except Exception as e:
-        return False, f"portal err: {e}"
+        return False, f"{last_err}; v3 err: {e}" if last_err else f"portal err: {e}"
 
 
 def write_status(data):

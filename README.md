@@ -9,7 +9,7 @@ Turn a Raspberry Pi 4B into an unattended **single-radio 5GHz concurrent AP+STA 
 ## 核心特性
 
 - **单网卡 5GHz AP+STA 并发**：利用树莓派 4B 板载无线芯片（`brcmfmac` / CYW43455）支持的 `managed + AP` 同信道并发能力，`wlan0` 连接校园网（或 `eth0` 插网线优先作为 WAN），动态创建虚拟接口 `uap0` 广播 5GHz WPA2 热点（最多支持 32 台设备），自动派生唯一本地管理 MAC 并对齐上游信道。
-- **Dr.COM (eportal) 自动认证与保活**：后台守护进程每 30 秒巡检外网连通性，断线自动向校园网 Dr.COM 门户发起认证；同时监控 `wlan0` 信道变更，自动重启对齐 `uap0` 热点信道。
+- **Dr.COM (eportal) 自动认证与保活**：后台守护进程每 30 秒**强制走纯 IPv4** 巡检 HTTP 204 连通性（避免部分高校免认证 IPv6 掩盖 IPv4 掉线），断线自动向校园网 Dr.COM 门户发起认证（支持新版 **Dr.COM v4 参数 XOR 加密接口 `/eportal/portal/login`** 与旧版 **v3 `/eportal/?c=Portal&a=login`** 自动回退）；同时监控 `wlan0` 信道变更，自动重启对齐 `uap0` 热点信道。
 - **双栈 IPv4 + 教育网 IPv6 加速（NAT66 + RA）**：自动设置 `accept_ra=2` + `ipv6.forwarding=1`，在开启转发的同时保住上级 IPv6 默认路由；通过 ULA `/64` + `dnsmasq` 无状态 RA + `nftables` NAT66，让所有下联手机/电脑吃满原生教育网 IPv6 通道。
 - **零冲突防火墙 & 独立服务隔离**：
   - 所有 NAT、Forward、TCP SYN MSS 钳制与流量计数规则全部写入独立 `nftables` 表（`inet pi_router` / `inet pi_stats`），**绝不 `flush ruleset`**，不破坏 Tailscale、Docker 或 UFW。
@@ -60,7 +60,7 @@ nano config.env
 > **如何获取本校 Dr.COM 参数？**
 > 1. 用电脑连上校园网，打开浏览器触发认证页面，观察地址栏，例如：
 >    `http://<PORTAL_HOST>/a79.htm?wlanuserip=10.x.x.x&wlanacip=<PORTAL_AC_IP>`
-> 2. 按 `F12` 打开浏览器开发者工具 → **Network（网络）** → 点击登录，查看发出的 `/eportal/?c=Portal&a=login...` 请求，核对 `PORTAL_HOST`、`PORTAL_PORT`（常见为 `801`）、`PORTAL_AC_IP`、`PORTAL_AC_NAME` 以及学号是否带运营商后缀（例如 `@telecom` / `@cmcc` / `@unicom`）。
+> 2. 按 `F12` 打开浏览器开发者工具 → **Network（网络）** → 点击登录，查看发出的 `/eportal/portal/login`（Dr.COM v4，若含 `encrypt=1` 则脚本会自动按 `PORTAL_SECRET_KEY` 加密）或 `/eportal/?c=Portal&a=login`（旧版 v3）请求，核对 `PORTAL_HOST`、`PORTAL_PORT`（常见为 `801`）、`PORTAL_AC_IP`、`PORTAL_AC_NAME` 以及学号是否带运营商后缀（例如 `@telecom` / `@cmcc` / `@unicom`）。
 > 3. 将上述参数和宿舍 Wi-Fi 信息填入 `config.env`（如果用有线 `eth0` 接校园网，留空 `CAMPUS_SSID` 即可）。
 
 ### 2. 运行一键安装脚本
